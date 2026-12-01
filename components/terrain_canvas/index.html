@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; font-family: sans-serif; }
+  #wrap { display: inline-block; user-select: none; }
+  canvas { display: block; border-radius: 6px; cursor: crosshair; outline: none; touch-action: none; }
+  canvas.grab { cursor: grab; } canvas.grabbing { cursor: grabbing; } canvas.resize { cursor: nwse-resize; }
+  #status { font-size: 13px; color: #555; margin-top: 6px; min-height: 18px; }
+  #hint { font-size: 12px; color: #888; margin-top: 2px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="map" tabindex="0"></canvas>
+  <div id="status">&nbsp;</div>
+  <div id="hint">누르기: 선택 · 끌기: 이동 · ■ 손잡이 끌기: 크기 · 빈 곳 더블클릭: 추가 · Delete: 삭제</div>
+</div>
+<script>
+// ---- Streamlit 컴포넌트 통신 (빌드 도구 없이 직접 구현) ----
+function send(type, extra) {
+  window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, extra), "*");
+}
+function setValue(v) { send("streamlit:setComponentValue", {value: v, dataType: "json"}); }
+function setHeight() { send("streamlit:setFrameHeight", {height: document.body.scrollHeight + 4}); }
+
+const canvas = document.getElementById("map"), ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const img = new Image();
+let args = null, regions = [], selected = null, S = 600, M = 100;
+let drag = null;          // {kind: "move"|"resize", id, x, y, extent, moved, startPx}
+let pendingDeselect = null, counter = 0;
+const MARKER = 11, HANDLE = 7;
+
+const toPx = (x, y) => [x / M * S, (1 - y / M) * S];
+const toMap = (px, py) => [Math.min(Math.max(px / S * M, 0), M), Math.min(Math.max((1 - py / S) * M, 0), M)];
+const byId = id => regions.find(r => r.id === id);
+
+function emit(ev) {
+  ev.seq = Date.now() + (counter++ % 1000) / 1000;   // 앱이 같은 이벤트를 두 번 처리하지 않게
+  setValue(ev);
+}
+
+function regionAtMap(x, y) {
+  // 1) 표식(번호 원) 우선  2) 앱이 계산해 준 판정 표 (지형 모양 그대로)
+  const [px, py] = toPx(x, y);
+  for (let i = regions.length - 1; i >= 0; i--) {
+    const [mx, my] = toPx(regions[i].x, regions[i].y);
+    if (Math.hypot(px - mx, py - my) <= MARKER + 3) return regions[i];
+  }
+  const step = args.hit_step, n = Math.floor(M / step);
+  const col = Math.min(n - 1, Math.floor(x / step)), row = Math.min(n - 1, Math.floor(y / step));
+  const idx = args.hit[row * n + col];
+  return idx >= 0 ? regions[idx] : null;
+}
+
+function handlePos(r) { return toPx(r.x + r.extent, r.y); }   // 오른쪽(동쪽) 테두리
+
+function draw() {
+  ctx.clearRect(0, 0, S, S);
+  if (img.complete && img.naturalWidth) ctx.drawImage(img, 0, 0, S, S);
+  // 격자 (10 단위)
+  ctx.strokeStyle = "rgba(0,0,0,0.12)"; ctx.lineWidth = 1;
+  for (let v = 10; v < M; v += 10) {
+    const p = v / M * S;
+    ctx.beginPath(); ctx.moveTo(p, 0); ctx.lineTo(p, S); ctx.moveTo(0, p); ctx.lineTo(S, p); ctx.stroke();
+  }
+  for (const r of regions) {
+    const isSel = r.id === selected;
+    const [cx, cy] = toPx(r.x, r.y);
+    if (isSel) {
+      const rad = r.extent / M * S;
+      ctx.setLineDash([6, 4]); ctx.lineWidth = 2; ctx.strokeStyle = args.selected_color;
+      ctx.beginPath(); ctx.arc(cx, cy, rad, 0, 2 * Math.PI); ctx.stroke(); ctx.setLineDash([]);
+      const [hx, hy] = handlePos(r);
+      ctx.fillStyle = "#fff"; ctx.strokeStyle = args.selected_color;
+      ctx.fillRect(hx - HANDLE, hy - HANDLE, 2 * HANDLE, 2 * HANDLE);
+      ctx.strokeRect(hx - HANDLE, hy - HANDLE, 2 * HANDLE, 2 * HANDLE);
+    }
+    ctx.beginPath(); ctx.arc(cx, cy, MARKER, 0, 2 * Math.PI);
+    ctx.fillStyle = isSel ? args.selected_color : r.color; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = "#000"; ctx.stroke();
+    ctx.fillStyle = isSel ? "#fff" : "#000"; ctx.font = "bold 11px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(String(r.num), cx, cy + 0.5);
+  }
+}
+
+function pointer(e) {
+  const b = canvas.getBoundingClientRect();
+  return [e.clientX - b.left, e.clientY - b.top];
+}
+
+canvas.addEventListener("pointerdown", e => {
+  if (!args) return;
+  canvas.focus();
+  const [px, py] = pointer(e), [x, y] = toMap(px, py);
+  const sel = byId(selected);
+  if (sel) {
+    const [hx, hy] = handlePos(sel);
+    if (Math.abs(px - hx) <= HANDLE + 3 && Math.abs(py - hy) <= HANDLE + 3) {
+      drag = {kind: "resize", id: sel.id, extent0: sel.extent, moved: false, startPx: [px, py]};
+      canvas.setPointerCapture(e.pointerId); canvas.className = "resize"; return;
+    }
+  }
+  const r = regionAtMap(x, y);
+  if (r) {
+    if (pendingDeselect) { clearTimeout(pendingDeselect); pendingDeselect = null; }
+    const changed = r.id !== selected;
+    selected = r.id;
+    drag = {kind: "move", id: r.id, x0: r.x, y0: r.y, dx: x - r.x, dy: y - r.y, moved: false,
+            startPx: [px, py], changed: changed};
+    canvas.setPointerCapture(e.pointerId); canvas.className = "grabbing"; draw();
+  } else if (selected !== null) {
+    // 빈 곳 클릭 → 선택 해제. 더블클릭(추가)일 수 있으니 잠깐 기다림
+    if (pendingDeselect) clearTimeout(pendingDeselect);     // 더블클릭의 두 번째 누름이 타이머를 겹쳐 만들지 않게
+    pendingDeselect = setTimeout(() => { pendingDeselect = null; selected = null; draw(); emit({type: "select", id: null}); }, 260);
+  }
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (!args) return;
+  const [px, py] = pointer(e), [x, y] = toMap(px, py);
+  if (drag) {
+    const r = byId(drag.id);
+    if (!drag.moved && Math.hypot(px - drag.startPx[0], py - drag.startPx[1]) < 4) return;
+    drag.moved = true;
+    if (drag.kind === "move") {
+      r.x = Math.round(Math.min(Math.max(x - drag.dx, 0), M));
+      r.y = Math.round(Math.min(Math.max(y - drag.dy, 0), M));
+      statusEl.textContent = `${r.label} → (${r.x}, ${r.y})`;
+    } else {
+      r.extent = Math.max(3, Math.round(Math.hypot(x - r.x, y - r.y)));
+      statusEl.textContent = `${r.label} · 반경 약 ${r.extent}`;
+    }
+    draw(); return;
+  }
+  const r = regionAtMap(x, y), sel = byId(selected);
+  let onHandle = false;
+  if (sel) { const [hx, hy] = handlePos(sel); onHandle = Math.abs(px - hx) <= HANDLE + 3 && Math.abs(py - hy) <= HANDLE + 3; }
+  canvas.className = onHandle ? "resize" : (r ? "grab" : "");
+  statusEl.textContent = `(${Math.round(x)}, ${Math.round(y)})` + (r ? ` · ${r.label}` : "");
+});
+
+function endDrag() {
+  if (!drag) return;
+  const d = drag, r = byId(d.id); drag = null; canvas.className = "grab";
+  if (!r) return;
+  if (d.kind === "move" && d.moved) emit({type: "move", id: r.id, x: r.x, y: r.y});
+  else if (d.kind === "resize" && d.moved) emit({type: "resize", id: r.id, extent: r.extent});
+  else if (d.kind === "move" && d.changed) emit({type: "select", id: r.id});
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("pointerleave", () => { if (!drag) statusEl.innerHTML = "&nbsp;"; });
+
+canvas.addEventListener("dblclick", e => {
+  if (!args) return;
+  const [px, py] = pointer(e), [x, y] = toMap(px, py);
+  if (regionAtMap(x, y)) return;          // 지형 위 더블클릭은 무시 (선택·이동만)
+  if (pendingDeselect) { clearTimeout(pendingDeselect); pendingDeselect = null; }
+  emit({type: "add", x: Math.round(x), y: Math.round(y)});
+});
+
+canvas.addEventListener("keydown", e => {
+  if ((e.key === "Delete" || e.key === "Backspace") && selected !== null) {
+    e.preventDefault(); emit({type: "delete", id: selected});
+  } else if (e.key === "Escape" && selected !== null) {
+    selected = null; draw(); emit({type: "select", id: null});
+  }
+});
+
+window.addEventListener("message", e => {
+  const msg = e.data;
+  if (!msg || msg.type !== "streamlit:render") return;
+  if (drag) return;                          // 끄는 중에는 화면을 덮어쓰지 않음
+  args = msg.args;
+  regions = args.regions.map(r => Object.assign({}, r));
+  selected = args.selected;
+  M = args.map_size; S = args.size;
+  if (canvas.width !== S) { canvas.width = S; canvas.height = S; }
+  if (img.src !== args.image) { img.onload = draw; img.src = args.image; }
+  draw(); setHeight();
+});
+
+send("streamlit:componentReady", {apiVersion: 1});
+</script>
+</body>
+</html>
